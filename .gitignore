@@ -1,0 +1,28 @@
+## User-specific / Custom files
+bin/
+obj/
+*.log
+classcontext-*-screenshot.png
+classcontext-screenshot.png
+
+## dotnet / Visual Studio standard ignores
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## Publish / Build outputs
+publish/
+[Bb]in/
+[Oo]bj/
+
+## User Secrets
+# Under dotnet project config directories
+**/UserSecrets/
+**/usersecrets/
+
+## OS Metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,237 @@
+@page "/"
+@using System.Text.RegularExpressions
+@using IdeyClass.Shared
+@inject HttpClient Http
+
+<PageTitle>Get Class Context</PageTitle>
+
+<section class="workspace">
+    <header class="app-header">
+        <div>
+            <p class="eyebrow">Get Class Context</p>
+            <h1>Lecture notes from raw class material.</h1>
+        </div>
+        <div class="status-pill @StatusClass" title="@IntelligenceMessage">
+            @StatusLabel
+        </div>
+    </header>
+
+    <section class="capture-panel">
+        <div class="field-group">
+            <label for="courseCode">Course</label>
+            <input id="courseCode" @bind="CourseCode" maxlength="24" placeholder="CSC309" />
+        </div>
+
+        <div class="field-group">
+            <label for="lectureTitle">Lecture title</label>
+            <input id="lectureTitle" @bind="LectureTitle" maxlength="80" placeholder="Data structures review" />
+        </div>
+
+        <div class="field-group file-field">
+            <label for="audioFile">Audio file</label>
+            <InputFile id="audioFile" OnChange="HandleAudioSelected" accept="audio/*" />
+            @if (!string.IsNullOrWhiteSpace(AudioFileName))
+            {
+                <span>@AudioFileName</span>
+            }
+        </div>
+
+        <div class="field-group transcript-field">
+            <label for="transcript">Transcript</label>
+            <textarea id="transcript" @bind="TranscriptText" placeholder="Paste a transcript here. The intelligence API will turn it into study notes."></textarea>
+        </div>
+
+        <div class="action-row">
+            <button type="button" class="secondary-button" @onclick="LoadSample" disabled="@IsBusy">Use sample</button>
+            <button type="button" class="primary-button" @onclick="GenerateNotesAsync" disabled="@IsGenerateDisabled">
+                @(IsBusy ? "Generating..." : "Generate notes")
+            </button>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(ErrorMessage))
+        {
+            <div class="inline-alert">@ErrorMessage</div>
+        }
+    </section>
+
+    <section class="results-grid">
+        <article class="signal-panel">
+            <p class="section-label">Pipeline</p>
+            @foreach (var step in PipelineSteps)
+            {
+                <div class="pipeline-step @GetStepClass(step)">
+                    <span></span>
+                    <div>
+                        <strong>@step.Name</strong>
+                        <p>@step.Detail</p>
+                    </div>
+                </div>
+            }
+        </article>
+
+        <article class="notes-panel">
+            <div class="panel-heading">
+                <p class="section-label">Generated Notes</p>
+                <span>@WordCount words</span>
+            </div>
+
+            @if (Notes is null)
+            {
+                <div class="empty-state">
+                    <h2>Ready when the transcript is.</h2>
+                    <p>The API will use OpenRouter when configured, or local fallback notes while you finish setup.</p>
+                </div>
+            }
+            else
+            {
+                <div class="notes-output">
+                    <div class="result-meta">
+                        <span>@Notes.Provider</span>
+                        <span>@Notes.Model</span>
+                        @if (Notes.UsedFallback)
+                        {
+                            <span>Fallback</span>
+                        }
+                    </div>
+
+                    <h2>@Notes.Title</h2>
+                    <p class="summary">@Notes.Summary</p>
+                    <p class="status-copy">@Notes.StatusMessage</p>
+
+                    <div class="concept-list">
+                        @foreach (var concept in Notes.Concepts)
+                        {
+                            <span>@concept.Name: @concept.Definition</span>
+                        }
+                    </div>
+
+                    <h3>Timeline</h3>
+                    @foreach (var lectureSection in Notes.Sections)
+                    {
+                        <div class="timeline-item">
+                            <strong>@lectureSection.Label</strong>
+                            <p>@lectureSection.Text</p>
+                            <small>@lectureSection.Explanation</small>
+                        </div>
+                    }
+
+                    <h3>Markdown</h3>
+                    <pre>@Notes.Markdown</pre>
+                </div>
+            }
+        </article>
+    </section>
+</section>
+
+@code {
+    private string CourseCode { get; set; } = "CSC309";
+    private string LectureTitle { get; set; } = "Class context prototype";
+    private string TranscriptText { get; set; } = string.Empty;
+    private string? AudioFileName { get; set; }
+    private string IntelligenceMessage { get; set; } = "Checking intelligence API...";
+    private string ErrorMessage { get; set; } = string.Empty;
+    private LectureNotesResponse? Notes { get; set; }
+    private int ActiveStep { get; set; }
+    private bool IsBusy { get; set; }
+    private bool IsApiConfigured { get; set; }
+
+    private List<PipelineStep> PipelineSteps { get; } =
+    [
+        new("Capture", "Audio upload or pasted transcript"),
+        new("Send", "Call the local intelligence API"),
+        new("Reason", "OpenRouter analyzes summaries and concepts"),
+        new("Format", "Return notes and markdown")
+    ];
+
+    private bool IsGenerateDisabled => IsBusy || string.IsNullOrWhiteSpace(TranscriptText);
+    private int WordCount => Regex.Matches(TranscriptText, @"\b\S+\b").Count;
+    private string StatusLabel => IsApiConfigured ? "AI ready" : "Local fallback";
+    private string StatusClass => IsApiConfigured ? "ready" : "fallback";
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshHealthAsync();
+    }
+
+    private async Task RefreshHealthAsync()
+    {
+        try
+        {
+            var health = await Http.GetFromJsonAsync<IntelligenceHealthResponse>("api/intelligence/health");
+            IsApiConfigured = health?.Configured == true;
+            IntelligenceMessage = health?.Message ?? "Intelligence API did not return a status.";
+        }
+        catch (Exception ex)
+        {
+            IsApiConfigured = false;
+            IntelligenceMessage = "The intelligence API is not running yet.";
+            ErrorMessage = $"Start the API server to enable generation. Details: {ex.Message}";
+        }
+    }
+
+    private Task HandleAudioSelected(InputFileChangeEventArgs args)
+    {
+        AudioFileName = args.File.Name;
+        ActiveStep = Math.Max(ActiveStep, 1);
+        return Task.CompletedTask;
+    }
+
+    private async Task LoadSample()
+    {
+        CourseCode = "CSC309";
+        LectureTitle = "Hash tables and collision handling";
+        TranscriptText = "Today we introduced hash tables as a way to store key value pairs with fast average lookup. The lecturer explained that a hash function maps a key into an array index. Collisions happen when two keys map to the same index, so we compared separate chaining with open addressing. Separate chaining keeps a small list at each bucket, while open addressing searches for the next available slot. The class also discussed load factor, why resizing matters, and how poor hash functions can turn an efficient structure into slow repeated scanning. In the final example, student IDs were inserted into a table and the lecturer traced each collision step by step.";
+        await GenerateNotesAsync();
+    }
+
+    private async Task GenerateNotesAsync()
+    {
+        if (IsGenerateDisabled)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        ErrorMessage = string.Empty;
+        ActiveStep = 2;
+
+        try
+        {
+            var request = new LectureAnalysisRequest(
+                CourseCode.Trim(),
+                LectureTitle.Trim(),
+                TranscriptText.Trim());
+
+            ActiveStep = 3;
+            var response = await Http.PostAsJsonAsync("api/lectures/analyze", request);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var details = await response.Content.ReadAsStringAsync();
+                ErrorMessage = $"The intelligence API returned {(int)response.StatusCode}. {details}";
+                return;
+            }
+
+            Notes = await response.Content.ReadFromJsonAsync<LectureNotesResponse>();
+            ActiveStep = 4;
+            await RefreshHealthAsync();
+        }
+        catch (Exception ex)
+        {
+            ActiveStep = 1;
+            ErrorMessage = $"Could not reach the intelligence API. {ex.Message}";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private string GetStepClass(PipelineStep step)
+    {
+        var index = PipelineSteps.IndexOf(step) + 1;
+        return index <= ActiveStep ? "complete" : string.Empty;
+    }
+
+    private sealed record PipelineStep(string Name, string Detail);
+}
