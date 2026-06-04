@@ -4,4 +4,5 @@ public sealed record IntelligenceHealthResponse(
     bool Configured,
     string Provider,
     string Model,
-    string Message);
+    string Message,
+    bool SpeechConfigured = false);
