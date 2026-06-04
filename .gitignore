@@ -26,3 +26,6 @@ publish/
 ## OS Metadata
 .DS_Store
 Thumbs.db
+
+## Local configurations
+IdeyClass.Api/appsettings.json
