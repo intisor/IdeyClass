@@ -2,6 +2,8 @@
 @using System.Text.RegularExpressions
 @using IdeyClass.Shared
 @inject HttpClient Http
+@inject IJSRuntime JS
+@implements IDisposable
 
 <PageTitle>Get Class Context</PageTitle>
 
@@ -11,10 +13,22 @@
             <p class="eyebrow">Get Class Context</p>
             <h1>Lecture notes from raw class material.</h1>
         </div>
-        <div class="status-pill @StatusClass" title="@IntelligenceMessage">
-            @StatusLabel
+        <div class="status-indicators">
+            <div class="status-pill @(IsSpeechApiConfigured ? "ready" : "offline")" title="Azure Speech status for live voice recording and transcription">
+                Voice: @(IsSpeechApiConfigured ? "Speech Ready" : "Manual Paste Only")
+            </div>
+            <div class="status-pill @(IsApiConfigured ? "ready" : "fallback")" title="@IntelligenceMessage">
+                Notes: @(IsApiConfigured ? "AI Reasoner" : "Local Heuristics")
+            </div>
         </div>
     </header>
+
+    @if (IsRecording)
+    {
+        <div class="live-recording-banner">
+            <span class="pulse-dot"></span> LIVE RECORDING ACTIVE — Speak clearly into the microphone.
+        </div>
+    }
 
     <section class="capture-panel">
         <div class="field-group">
@@ -27,18 +41,39 @@
             <input id="lectureTitle" @bind="LectureTitle" maxlength="80" placeholder="Data structures review" />
         </div>
 
-        <div class="field-group file-field">
-            <label for="audioFile">Audio file</label>
-            <InputFile id="audioFile" OnChange="HandleAudioSelected" accept="audio/*" />
-            @if (!string.IsNullOrWhiteSpace(AudioFileName))
+        <div class="field-group recording-field">
+            <label>Live audio recording</label>
+            <div class="recording-controls">
+                <button type="button" class="record-button @(IsRecording ? "recording" : "")" @onclick="ToggleRecordingAsync" disabled="@IsBusy">
+                    <span class="record-dot @(IsRecording ? "pulse" : "")"></span>
+                    @(IsRecording ? "Stop recording" : "Record live lecture")
+                </button>
+                @if (!string.IsNullOrWhiteSpace(LiveStatus))
+                {
+                    <span class="live-status">@LiveStatus</span>
+                }
+            </div>
+            @if (!string.IsNullOrWhiteSpace(LocalAudioUrl))
             {
-                <span>@AudioFileName</span>
+                <div class="local-playback-container">
+                    <audio src="@LocalAudioUrl" controls class="local-audio-player"></audio>
+                    <a href="@LocalAudioUrl" download="lecture-recording.webm" class="download-link">
+                        Download Audio Recording
+                    </a>
+                </div>
             }
         </div>
 
         <div class="field-group transcript-field">
             <label for="transcript">Transcript</label>
-            <textarea id="transcript" @bind="TranscriptText" placeholder="Paste a transcript here. The intelligence API will turn it into study notes."></textarea>
+            <textarea id="transcript" @bind="TranscriptText" placeholder="Pasted transcript or live-captured notes from your mic will appear here."></textarea>
+            @if (!string.IsNullOrWhiteSpace(CurrentInterimText))
+            {
+                <div class="interim-text">
+                    <span class="live-badge">Live</span>
+                    <p>@CurrentInterimText</p>
+                </div>
+            }
         </div>
 
         <div class="action-row">
@@ -127,26 +162,31 @@
     private string CourseCode { get; set; } = "CSC309";
     private string LectureTitle { get; set; } = "Class context prototype";
     private string TranscriptText { get; set; } = string.Empty;
-    private string? AudioFileName { get; set; }
     private string IntelligenceMessage { get; set; } = "Checking intelligence API...";
     private string ErrorMessage { get; set; } = string.Empty;
     private LectureNotesResponse? Notes { get; set; }
     private int ActiveStep { get; set; }
     private bool IsBusy { get; set; }
     private bool IsApiConfigured { get; set; }
+    private bool IsSpeechApiConfigured { get; set; }
+
+    // Live Recording State
+    private bool IsRecording { get; set; }
+    private string LiveStatus { get; set; } = string.Empty;
+    private string CurrentInterimText { get; set; } = string.Empty;
+    private DotNetObjectReference<Home>? selfReference;
+    private string? LocalAudioUrl { get; set; }
 
     private List<PipelineStep> PipelineSteps { get; } =
     [
-        new("Capture", "Audio upload or pasted transcript"),
+        new("Capture", "Live recording or pasted transcript"),
         new("Send", "Call the local intelligence API"),
         new("Reason", "OpenRouter analyzes summaries and concepts"),
         new("Format", "Return notes and markdown")
     ];
 
-    private bool IsGenerateDisabled => IsBusy || string.IsNullOrWhiteSpace(TranscriptText);
+    private bool IsGenerateDisabled => IsBusy || IsRecording || string.IsNullOrWhiteSpace(TranscriptText);
     private int WordCount => Regex.Matches(TranscriptText, @"\b\S+\b").Count;
-    private string StatusLabel => IsApiConfigured ? "AI ready" : "Local fallback";
-    private string StatusClass => IsApiConfigured ? "ready" : "fallback";
 
     protected override async Task OnInitializedAsync()
     {
@@ -159,20 +199,130 @@
         {
             var health = await Http.GetFromJsonAsync<IntelligenceHealthResponse>("api/intelligence/health");
             IsApiConfigured = health?.Configured == true;
+            IsSpeechApiConfigured = health?.SpeechConfigured == true;
             IntelligenceMessage = health?.Message ?? "Intelligence API did not return a status.";
         }
         catch (Exception ex)
         {
             IsApiConfigured = false;
+            IsSpeechApiConfigured = false;
             IntelligenceMessage = "The intelligence API is not running yet.";
             ErrorMessage = $"Start the API server to enable generation. Details: {ex.Message}";
         }
     }
 
-    private Task HandleAudioSelected(InputFileChangeEventArgs args)
+    private async Task ToggleRecordingAsync()
     {
-        AudioFileName = args.File.Name;
+        if (IsRecording)
+        {
+            await StopRecordingAsync();
+        }
+        else
+        {
+            await StartRecordingAsync();
+        }
+    }
+
+    private async Task StartRecordingAsync()
+    {
+        ErrorMessage = string.Empty;
+        LocalAudioUrl = null;
+        LiveStatus = "Requesting token...";
+        try
+        {
+            var tokenResponse = await Http.GetFromJsonAsync<SpeechTokenResponse>("api/speech/token");
+            if (tokenResponse == null || string.IsNullOrWhiteSpace(tokenResponse.Token))
+            {
+                ErrorMessage = "Could not retrieve speech access token from the API.";
+                LiveStatus = string.Empty;
+                return;
+            }
+
+            LiveStatus = "Token received. Starting mic...";
+            StateHasChanged();
+
+            selfReference ??= DotNetObjectReference.Create(this);
+            await JS.InvokeVoidAsync("speechInterop.startSpeechRecognition", selfReference, tokenResponse.Token, tokenResponse.Region);
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = $"Failed to start recording. Details: {ex.Message}";
+            LiveStatus = string.Empty;
+        }
+    }
+
+    private async Task StopRecordingAsync()
+    {
+        LiveStatus = "Stopping...";
+        try
+        {
+            await JS.InvokeVoidAsync("speechInterop.stopSpeechRecognition");
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = $"Error stopping recording: {ex.Message}";
+        }
+    }
+
+    [JSInvokable]
+    public Task OnSpeechStarted()
+    {
+        IsRecording = true;
+        LiveStatus = "Listening live...";
         ActiveStep = Math.Max(ActiveStep, 1);
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task OnSpeechStopped(string? audioUrl)
+    {
+        IsRecording = false;
+        LiveStatus = string.Empty;
+        CurrentInterimText = string.Empty;
+        if (!string.IsNullOrWhiteSpace(audioUrl))
+        {
+            LocalAudioUrl = audioUrl;
+        }
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task OnSpeechRecognizing(string text)
+    {
+        CurrentInterimText = text;
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task OnSpeechRecognized(string text)
+    {
+        CurrentInterimText = string.Empty;
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            if (string.IsNullOrWhiteSpace(TranscriptText))
+            {
+                TranscriptText = text;
+            }
+            else
+            {
+                TranscriptText = TranscriptText.TrimEnd() + " " + text;
+            }
+        }
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task OnSpeechError(string error)
+    {
+        IsRecording = false;
+        LiveStatus = string.Empty;
+        CurrentInterimText = string.Empty;
+        ErrorMessage = error;
+        StateHasChanged();
         return Task.CompletedTask;
     }
 
@@ -233,5 +383,11 @@
         return index <= ActiveStep ? "complete" : string.Empty;
     }
 
+    public void Dispose()
+    {
+        selfReference?.Dispose();
+    }
+
     private sealed record PipelineStep(string Name, string Detail);
+    private sealed record SpeechTokenResponse(string Token, string Region);
 }
